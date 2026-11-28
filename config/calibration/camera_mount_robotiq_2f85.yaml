@@ -1,0 +1,18 @@
+# The wrist camera's pose on the flange (tool0 -> camera optical frame: x right, y down, z forward), the
+# hand-eye calibration (ur_api/camera_mount.py). Set with PUT /robot/camera_mount; used at the next start.
+xyz_m:
+- 0.098199
+- -0.012407
+- 0.030044
+rpy_rad:
+- 0.052725
+- 0.011693
+- 1.57531
+source:
+  set_by: api
+  at: 2026-11-27T14:57:44+0000
+  note: pipeFit hand-eye calibration, run 20261127-152457, 1.46 mm rms
+  client:
+    client: pipeFit
+    run: 20261127-152457
+    accepted_at: '2026-11-27T15:57:44+01:00'

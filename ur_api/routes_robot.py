@@ -16,7 +16,8 @@ import geom
 from ctx import C
 from errors import ApiError, err
 from gripper import OUTCOME_STATUS, grasp_verdict
-from motion import ROBOT_MODE_NAMES, SAFETY_NAMES, decode_error, joint_travel, traj_points
+import joint_path as JP
+from motion import ROBOT_MODE_NAMES, SAFETY_NAMES, _dur, decode_error, joint_travel, traj_points
 
 bp = Blueprint("robot", __name__)
 log = logging.getLogger("ur_rest_api")
@@ -723,6 +724,141 @@ def goto_joints():
         C.lock.release()
 
 
+def _path_traj(q0, pts, vels, acc):
+    """(2026-11-27) one RobotTrajectory from q0 through pts, timed by joint_path.time_path"""
+    from builtin_interfaces.msg import Duration
+    from moveit_msgs.msg import RobotTrajectory
+    from trajectory_msgs.msg import JointTrajectoryPoint
+    vmax = JP.urdf_velocity_limits(C.ros.urdf, C.cell.arm_joints)
+    t, pos, vel, accs = JP.time_path([list(q0)] + [list(p) for p in pts], vels, vmax, acc)
+    tr = RobotTrajectory()
+    tr.joint_trajectory.joint_names = list(C.cell.arm_joints)
+    for k in range(len(t)):
+        p = JointTrajectoryPoint()
+        p.positions = [float(v) for v in pos[k]]
+        p.velocities = [float(v) for v in vel[k]]
+        p.accelerations = [float(v) for v in accs[k]]
+        sec = int(t[k])
+        p.time_from_start = Duration(sec=sec, nanosec=int(round((float(t[k]) - sec) * 1e9)) % 1_000_000_000)
+        tr.joint_trajectory.points.append(p)
+    return tr, pos
+
+
+def do_joint_waypoints(g):
+    """plan (time the path, check it) and, unless dry_run, execute it as ONE motion"""
+    import routes_plan as RPL
+    q_now = C.motion.current_q()
+    pts, vels = g["points"], g["velocities"]
+    exempt = [C.cell.arm_joints.index(n) for n in C.cell.travel_exempt if n in C.cell.arm_joints]
+    limit = C.cell.max_travel_rad if g["max_travel"] is None else g["max_travel"]
+    for k, (a, b) in enumerate(zip([q_now] + pts[:-1], pts)):
+        d = [abs(y - x) for i, (x, y) in enumerate(zip(a, b)) if i not in exempt]
+        if limit and max(d) > limit:
+            return jsonify({"error": "step_too_large", "msg": f"points[{k}] is {math.degrees(max(d)):.0f} deg from the point before it in one joint "
+                            f"(max {math.degrees(limit):.0f}, wrist_3 exempt): split the move", "index": k}), 400
+    for k, q in enumerate(pts):
+        bad = C.cell.near_limits(q)
+        if bad:
+            return jsonify({"error": "target_near_limit", "msg": f"points[{k}] puts a joint within {C.cell.limit_margin} rad of its limit",
+                            "index": k, "joints_near_limit": bad}), 400
+    if not g["dry_run"]:
+        rej = preflight()
+        if rej:
+            return rej
+    info = {}
+
+    def plan_fn():
+        q0 = C.motion.current_q()          # a retry after a recovery starts where the arm is then
+        t0 = time.time()
+        traj, pos = _path_traj(q0, pts, vels, g["acceleration"])
+        st, _ = RPL._state(q0, g["width"])
+        valid, k, contacts, checked = RPL.interp_check([list(p) for p in pos], st, 0.01)
+        n = len(traj.joint_trajectory.points)
+        info.update(points=n, duration_s=round(_dur(traj.joint_trajectory.points[-1].time_from_start), 3), states_checked=checked,
+                    timing_s=round(time.time() - t0, 3))
+        if not valid:      # k: the trajectory sample (SAMPLE_DT_S apart) whose segment collides
+            info.update(collision_at_s=None if k is None else round(k * JP.SAMPLE_DT_S, 2), contacts=contacts)
+        return traj, valid, {"planning_time": info["timing_s"], "error_code": None if valid else "path_in_collision", "planner_used": "joint_waypoints"}
+
+    if g["dry_run"]:
+        traj, ok, _meta = plan_fn()
+        if ok:
+            C.motion.display(traj)
+        return jsonify({"outcome": "planned" if ok else "plan_failed", "dry_run": True, "planner_used": "joint_waypoints",
+                        "waypoints": len(pts), **info, "joint_travel_deg": {j: round(math.degrees(v), 1) for j, v in joint_travel(traj).items()},
+                        "velocity": vels, "acceleration": g["acceleration"]}), 200 if ok else 202
+    out = C.motion.plan_and_execute(plan_fn, g["auto_recover"], g["max_retries"], 0.0)   # the step guard above replaces the cumulative one
+    extra = {"planner_used": "joint_waypoints", "waypoints": len(pts), **info, "acceleration": g["acceleration"]}
+    if out["outcome"] == "plan_failed":
+        extra["moveit_error"] = "the timed path collides" if info.get("contacts") is not None else "no path"
+    return motion_response(out, extra)
+
+
+@bp.route("/control/goto_joint_path", methods=["POST"])
+def goto_joint_path():
+    """(2026-11-27) Move through joint waypoints in ONE motion, without stopping at them: JSON {"points": [[6], ...]
+    (rad, from where the arm is), "velocity": 0.2 or one per point (0.01..0.5 of the joint speed limits; point k's
+    value is the speed on the way TO it), "acceleration": 0.1 (0.01..0.5), "gripper_width_m" (for the collision
+    check, default the gripper's), "dry_run": false, "max_joint_travel_deg": 100 (per step between two points,
+    wrist_3 exempt), "auto_recover", "max_retries"}. The path: straight joint lines between the points with each
+    corner rounded (at most 0.05 rad from it; first and last point exact), timed within the limits, every sample
+    collision-checked (0.01 rad) before it runs. Why: one goto_joints per waypoint stops at every one. /control/stop
+    works; /control/resume continues with the points not yet passed. WARNING: moves the arm (unless dry_run)."""
+    d = request.get_json(silent=True) or {}
+    try:
+        raw = d.get("points")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("points must be a non-empty list of joint lists")
+        if len(raw) > 500:
+            raise ValueError("at most 500 points")
+        n = C.cell.n_joints
+        pts = []
+        for i, p in enumerate(raw):
+            if not isinstance(p, list) or len(p) != n or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in p):
+                raise ValueError(f"points[{i}] must be {n} finite numbers (rad)")
+            pts.append([float(v) for v in p])
+        lo, hi = SPEED_RANGE
+        v = d.get("velocity", 0.2)
+        vels = [float(x) for x in v] if isinstance(v, list) else [float(v)] * len(pts)
+        if len(vels) != len(pts):
+            raise ValueError("velocity: one number, or one per point")
+        acc = float(d.get("acceleration", 0.1))
+        for k, x in [("velocity", y) for y in vels] + [("acceleration", acc)]:
+            if not (math.isfinite(x) and lo <= x <= hi):
+                raise ValueError(f"{k} must be in {lo}..{hi}")
+        w = d.get("gripper_width_m")
+        if w is not None and (isinstance(w, bool) or not isinstance(w, (int, float)) or not 0.0 <= w <= C.cell.max_width):
+            raise ValueError(f"gripper_width_m is the total opening, 0..{C.cell.max_width} m")
+        mjt = d.get("max_joint_travel_deg")
+        mt = None if mjt is None else math.radians(float(mjt))
+        if mt is not None and mt < 0:
+            raise ValueError("max_joint_travel_deg must be >= 0")
+        g = {"points": pts, "velocities": vels, "acceleration": acc, "width": None if w is None else float(w), "max_travel": mt,
+             "dry_run": _flag(d.get("dry_run", False), False), "auto_recover": _flag(d.get("auto_recover", True)),
+             "max_retries": int(d.get("max_retries", 1))}
+    except (TypeError, ValueError) as e:
+        return jsonify({"error": "bad goto_joint_path args", "msg": str(e)}), 400
+    if not C.lock.acquire(blocking=False):
+        return busy()
+    C.activity = {"what": "Planning" if g["dry_run"] else "Moving arm", "since": time.time()}
+    try:
+        if not g["dry_run"]:
+            _remember(kind="joint_path", g=g)
+        return do_joint_waypoints(g)
+    finally:
+        C.activity = None
+        C.lock.release()
+
+
+def _rest_of_path(g):
+    """resume: the points after the one nearest to where the arm stopped"""
+    q = np.array(C.motion.current_q())
+    k = int(np.argmin([np.abs(np.array(p) - q).max() for p in g["points"]]))
+    k += 1 if np.abs(np.array(g["points"][k]) - q).max() < 0.005 else 0
+    k = min(k, len(g["points"]) - 1)
+    return dict(g, points=g["points"][k:], velocities=g["velocities"][k:], dry_run=False)
+
+
 @bp.route("/control/goto_pose", methods=["GET"])
 @with_lock
 def goto_pose():
@@ -760,6 +896,8 @@ def resume():
         return jsonify({"error": "recovery_failed", "msg": why}), 409
     if lm["kind"] == "cartesian":
         return do_cartesian(lm["m"], lm["max_travel"], lm["velocity"], acceleration=lm.get("acceleration"))
+    if lm["kind"] == "joint_path":
+        return do_joint_waypoints(_rest_of_path(lm["g"]))
     if lm["kind"] == "joint":
         return do_joint_path(lm["m"], lm["planner_id"], lm["max_travel"], lm.get("velocity", 0.3), lm.get("acceleration", 0.05))
     return do_goto(dict(lm["g"], dry_run=False))
