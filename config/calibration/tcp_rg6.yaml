@@ -8,13 +8,13 @@ xyz_m:
 rotvec_rad:
 - 0.0
 - 0.0
-- -3.141593
+- 3.141593
 rpy_rad:
 - 0.0
-- 0.0
-- -3.141593
+- -0.0
+- 3.141593
 source:
   set_by: api
-  at: 2026-11-25T14:18:42+0000
+  at: 2026-11-28T14:53:46+0000
   robot_ip: 192.168.56.101
   note: entered on pipeFit's gripper card

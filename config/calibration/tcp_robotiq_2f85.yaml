@@ -15,6 +15,6 @@ rpy_rad:
 - -3.14159
 source:
   set_by: controller
-  at: 2026-11-21T12:59:46+0000
+  at: 2026-11-28T14:48:41+0000
   robot_ip: 192.168.56.101
   note: 'the controller''s active TCP (pendant: Installation > General > TCP)'
